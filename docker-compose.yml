@@ -1,0 +1,98 @@
+# ═══════════════════════════════════════════════════════════════
+# RAG System — docker-compose.yml
+#
+# Services:
+#   ollama  — Ollama LLM runtime (auto-pulls qwen3:9b on first start)
+#   rag     — Flask RAG backend + UI
+#
+# CONFIGURE BEFORE RUNNING:
+#   1. Set TEXT_EMBED_MODEL_PATH to your GGUF file path (host)
+#   2. Optionally change GGUF_HOST_DIR to the folder containing the GGUF
+#
+# Usage:
+#   TEXT_EMBED_MODEL_PATH=/path/to/model.gguf docker-compose up --build
+#   # or set it in a .env file next to docker-compose.yml
+# ═══════════════════════════════════════════════════════════════
+
+version: "3.9"
+
+# Read .env automatically (TEXT_EMBED_MODEL_PATH etc.)
+# Create a .env file with:
+#   TEXT_EMBED_MODEL_PATH=/absolute/path/to/nomic-embed-text-v2-moe.Q8_0.gguf
+#   LLM_MODEL=qwen3:9b
+
+services:
+
+  # ── Ollama LLM runtime ──────────────────────────────────────
+  ollama:
+    image: ollama/ollama:latest
+    container_name: rag_ollama
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    ports:
+      - "11434:11434"
+    # Pull the model on first start
+    entrypoint: >
+      sh -c "ollama serve &
+             sleep 8 &&
+             ollama pull ${LLM_MODEL:-qwen3:9b} &&
+             wait"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  # ── RAG backend + UI ────────────────────────────────────────
+  rag:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VISION_EMBED_MODEL: ${VISION_EMBED_MODEL:-nomic-ai/nomic-embed-vision-v1.5}
+    container_name: rag_app
+    restart: unless-stopped
+    depends_on:
+      ollama:
+        condition: service_healthy
+    ports:
+      - "${PORT:-7860}:7860"
+    volumes:
+      # Mount the GGUF model — directory is bound, filename set via env
+      - type: bind
+        source: ${GGUF_HOST_DIR:-/tmp}
+        target: /models
+      # Persist ChromaDB between restarts
+      - chroma_data:/data/chroma_db
+      # Persist HuggingFace cache (vision model already baked in, but shared for updates)
+      - hf_cache:/root/.cache/huggingface
+    environment:
+      # ── REQUIRED — path inside the container (/models/<filename>)
+      TEXT_EMBED_MODEL_PATH: /models/${GGUF_FILENAME:-nomic-embed-text-v2-moe.Q8_0.gguf}
+      VISION_EMBED_MODEL:    ${VISION_EMBED_MODEL:-nomic-ai/nomic-embed-vision-v1.5}
+      LLM_MODEL:             ${LLM_MODEL:-qwen3:9b}
+      OLLAMA_HOST:           http://ollama:11434
+      CHROMA_DB_PATH:        /data/chroma_db
+      HOST:                  0.0.0.0
+      PORT:                  "7860"
+      MAX_UPLOAD_MB:         ${MAX_UPLOAD_MB:-100}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:7860/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+volumes:
+  ollama_data:
+  chroma_data:
+  hf_cache:

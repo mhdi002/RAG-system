@@ -1,0 +1,1167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RAG System — AI Knowledge Assistant</title>
+  <!-- React 17 UMD (no build step) -->
+  <script src="https://unpkg.com/react@17/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@17/umd/react-dom.production.min.js"></script>
+  <!-- Markdown renderer -->
+  <script src="https://cdn.jsdelivr.net/npm/marked@9/marked.min.js"></script>
+  <!-- DOMPurify for safe HTML rendering -->
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<div id="app"></div>
+<div id="toast-root"></div>
+
+<script>
+(function () {
+'use strict';
+
+var h = React.createElement;
+
+// ═══════════════════════════════════════════════════════════════════════
+// Constants
+// ═══════════════════════════════════════════════════════════════════════
+var LS_SESSIONS  = 'rag_sessions';
+var LS_ACTIVE    = 'rag_active_session';
+var API_BASE     = '';   // same origin
+
+var QUICK_ACTIONS = [
+  { icon: '📄', text: 'Summarize the uploaded document' },
+  { icon: '🔍', text: 'What are the key findings in the documents?' },
+  { icon: '🖼️', text: 'Describe the images found in the documents' },
+  { icon: '❓', text: 'What questions does this document answer?' },
+];
+
+// ═══════════════════════════════════════════════════════════════════════
+// Utilities
+// ═══════════════════════════════════════════════════════════════════════
+
+function generateId() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+}
+
+function formatTime(ts) {
+  var d = new Date(ts);
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatDate(ts) {
+  var d = new Date(ts);
+  var now = new Date();
+  var diff = now - d;
+  if (diff < 86400000) return 'Today';
+  if (diff < 172800000) return 'Yesterday';
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+function renderMarkdown(text) {
+  if (!text) return '';
+  try {
+    var raw = marked.parse(text, { breaks: true, gfm: true });
+    return DOMPurify.sanitize(raw);
+  } catch (e) {
+    return text;
+  }
+}
+
+// ── LocalStorage helpers ───────────────────────────────────────────
+function loadSessions() {
+  try { return JSON.parse(localStorage.getItem(LS_SESSIONS) || '[]'); }
+  catch (e) { return []; }
+}
+
+function saveSessions(sessions) {
+  try { localStorage.setItem(LS_SESSIONS, JSON.stringify(sessions)); }
+  catch (e) {}
+}
+
+function loadActiveId() {
+  return localStorage.getItem(LS_ACTIVE) || null;
+}
+
+function saveActiveId(id) {
+  if (id) localStorage.setItem(LS_ACTIVE, id);
+  else localStorage.removeItem(LS_ACTIVE);
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Toast hook
+// ═══════════════════════════════════════════════════════════════════════
+
+function useToast() {
+  var _t = React.useState([]);
+  var toasts = _t[0]; var setToasts = _t[1];
+
+  function toast(msg, type, duration) {
+    var id = generateId();
+    type = type || 'info';
+    duration = duration || 3500;
+    setToasts(function(prev) { return prev.concat([{ id: id, msg: msg, type: type }]); });
+    setTimeout(function() {
+      setToasts(function(prev) { return prev.filter(function(t) { return t.id !== id; }); });
+    }, duration);
+  }
+
+  return { toasts: toasts, toast: toast };
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Markdown message bubble
+// ═══════════════════════════════════════════════════════════════════════
+
+function MarkdownContent(props) {
+  var ref = React.useRef(null);
+
+  React.useEffect(function() {
+    if (!ref.current) return;
+    // Attach copy buttons to all pre > code blocks
+    ref.current.querySelectorAll('pre').forEach(function(pre) {
+      if (pre.querySelector('.code-copy-btn')) return;
+      var btn = document.createElement('button');
+      btn.className = 'code-copy-btn';
+      btn.textContent = 'Copy';
+      btn.onclick = function() {
+        var code = pre.querySelector('code');
+        navigator.clipboard.writeText(code ? code.textContent : pre.textContent).then(function() {
+          btn.textContent = '✓ Copied';
+          setTimeout(function() { btn.textContent = 'Copy'; }, 1800);
+        });
+      };
+      pre.style.position = 'relative';
+      pre.appendChild(btn);
+    });
+  }, [props.html]);
+
+  return h('div', {
+    ref: ref,
+    dangerouslySetInnerHTML: { __html: props.html },
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Sources panel
+// ═══════════════════════════════════════════════════════════════════════
+
+function SourcesPanel(props) {
+  var sources = props.sources || [];
+  if (!sources.length) return null;
+
+  var _open = React.useState(false);
+  var open = _open[0]; var setOpen = _open[1];
+
+  return h('div', null,
+    h('button', {
+      className: 'sources-toggle',
+      onClick: function() { setOpen(!open); },
+    },
+      open ? '▾' : '▸',
+      ' ' + sources.length + ' source' + (sources.length !== 1 ? 's' : '')
+    ),
+    open && h('div', { className: 'sources-panel' },
+      sources.map(function(s, i) {
+        return h('div', { className: 'source-chip', key: i },
+          s.chunk_type === 'image' && s.image_b64
+            ? h('img', {
+                className: 'source-thumb',
+                src: 'data:image/png;base64,' + s.image_b64,
+                alt: s.caption || 'Source image',
+              })
+            : null,
+          h('div', { className: 'source-content' },
+            h('div', { className: 'source-file' }, s.file + (s.page ? ' · p.' + s.page : '')),
+            s.caption
+              ? h('div', { className: 'source-snippet' }, s.caption)
+              : h('div', { className: 'source-snippet' }, s.snippet)
+          ),
+          h('div', null,
+            h('span', { className: 'source-type-badge ' + s.chunk_type }, s.chunk_type),
+            h('div', { className: 'source-score', style: { marginTop: 4 } },
+              (s.score * 100).toFixed(1) + '%'
+            )
+          )
+        );
+      })
+    )
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Message bubble
+// ═══════════════════════════════════════════════════════════════════════
+
+function MessageBubble(props) {
+  var msg = props.msg;
+  var isUser = msg.role === 'user';
+  var isStreaming = props.isStreaming && msg === props.streamingMsg;
+
+  var html = React.useMemo(function() {
+    if (isUser) return null;
+    return renderMarkdown(msg.content || '');
+  }, [msg.content, isUser]);
+
+  function copyText() {
+    navigator.clipboard.writeText(msg.content || '').catch(function() {});
+  }
+
+  return h('div', { className: 'message-row ' + (isUser ? 'user' : 'ai') },
+    h('div', { className: 'msg-avatar ' + (isUser ? 'user' : 'ai') },
+      isUser ? 'U' : '🤖'
+    ),
+    h('div', { className: 'msg-body' },
+      h('div', { className: 'msg-bubble' + (isStreaming ? ' streaming' : '') },
+        isUser
+          ? msg.content
+          : (msg.error
+              ? h('div', { className: 'msg-error' }, '⚠ ', msg.content)
+              : (html ? h(MarkdownContent, { html: html }) : h('div', { className: 'typing-indicator' },
+                  h('div', { className: 'typing-dot' }),
+                  h('div', { className: 'typing-dot' }),
+                  h('div', { className: 'typing-dot' })
+                ))
+            )
+      ),
+      // Sources for AI messages
+      !isUser && msg.sources && msg.sources.length > 0
+        ? h(SourcesPanel, { sources: msg.sources })
+        : null,
+      // Meta row
+      h('div', { className: 'msg-meta' },
+        h('span', { className: 'msg-time' }, formatTime(msg.ts)),
+        !isUser && !isStreaming
+          ? h('button', {
+              className: 'msg-action-btn',
+              title: 'Copy response',
+              onClick: copyText,
+            }, '📋')
+          : null
+      )
+    )
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Chat input bar
+// ═══════════════════════════════════════════════════════════════════════
+
+function ChatInputBar(props) {
+  var onSend       = props.onSend;
+  var isStreaming  = props.isStreaming;
+  var onStop       = props.onStop;
+  var collections  = props.collections  || [];
+  var selectedCols = props.selectedCols || [];
+  var onToggleCol  = props.onToggleCol;
+  var onSelectAll  = props.onSelectAll;
+  var onSelectNone = props.onSelectNone;
+
+  var _text = React.useState('');
+  var text = _text[0]; var setText = _text[1];
+  var taRef = React.useRef(null);
+
+  // Auto-resize textarea
+  React.useEffect(function() {
+    var ta = taRef.current;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(ta.scrollHeight, 180) + 'px';
+  }, [text]);
+
+  function handleSend() {
+    var t = text.trim();
+    if (!t || isStreaming) return;
+    if (!selectedCols.length) return;
+    onSend(t);
+    setText('');
+    if (taRef.current) { taRef.current.style.height = 'auto'; }
+  }
+
+  function handleKey(e) {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSend();
+    }
+  }
+
+  var canSend = text.trim().length > 0 && selectedCols.length > 0 && !isStreaming;
+
+  return h('div', { className: 'chat-input-area' },
+
+    // ── Collections selector strip ─────────────────────────────────
+    collections.length > 0 && h('div', { className: 'collections-strip' },
+      h('span', { className: 'collections-strip-label' }, '📚 Search in:'),
+      collections.map(function(col) {
+        var sel = selectedCols.indexOf(col.id) !== -1;
+        return h('button', {
+          key: col.id,
+          className: 'collection-chip' + (sel ? ' selected' : ''),
+          onClick: function() { onToggleCol(col.id); },
+          title: col.source_file + '\n' + col.text_count + ' text · ' + col.image_count + ' image chunks',
+        },
+          h('div', { className: 'collection-chip-dot' }),
+          col.name
+        );
+      }),
+      collections.length > 1 && h('button', { className: 'kb-select-btn', onClick: onSelectAll }, 'All'),
+      collections.length > 1 && h('button', { className: 'kb-select-btn', onClick: onSelectNone }, 'None')
+    ),
+    collections.length === 0 && h('div', { className: 'collections-strip' },
+      h('span', { className: 'no-collections-hint' },
+        '📂 Upload a document in the Knowledge Base panel to start chatting'
+      )
+    ),
+
+    // ── Input row ──────────────────────────────────────────────────
+    h('div', { className: 'input-row' },
+      h('textarea', {
+        ref: taRef,
+        className: 'chat-textarea',
+        placeholder: selectedCols.length ? 'Ask anything about your documents… (Enter to send)' : 'Select collections above to chat',
+        value: text,
+        onChange: function(e) { setText(e.target.value); },
+        onKeyDown: handleKey,
+        disabled: !selectedCols.length,
+        rows: 1,
+      }),
+      isStreaming
+        ? h('button', { className: 'input-stop-btn', onClick: onStop, title: 'Stop generation' }, '⏹')
+        : h('button', {
+            className: 'input-send-btn',
+            onClick: handleSend,
+            disabled: !canSend,
+            title: 'Send (Enter)',
+          }, '➤')
+    ),
+    h('div', { className: 'input-hint' },
+      'Shift+Enter for new line · RAG answers are grounded in your documents'
+    )
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Knowledge Base Panel
+// ═══════════════════════════════════════════════════════════════════════
+
+function KBPanel(props) {
+  var collections  = props.collections  || [];
+  var selectedCols = props.selectedCols || [];
+  var onToggleCol  = props.onToggleCol;
+  var onSelectAll  = props.onSelectAll;
+  var onSelectNone = props.onSelectNone;
+  var onDelete     = props.onDelete;
+  var onIngest     = props.onIngest;
+  var onClose      = props.onClose;
+
+  var _file    = React.useState(null);
+  var selFile = _file[0]; var setSelFile = _file[1];
+  var _name    = React.useState('');
+  var colName = _name[0]; var setColName = _name[1];
+  var _drag    = React.useState(false);
+  var drag = _drag[0]; var setDrag = _drag[1];
+  var _loading = React.useState(false);
+  var loading = _loading[0]; var setLoading = _loading[1];
+  var _progress = React.useState(0);
+  var progress = _progress[0]; var setProgress = _progress[1];
+  var _status  = React.useState({ text: '', type: '' });
+  var status = _status[0]; var setStatus = _status[1];
+
+  var ALLOWED = '.pdf,.png,.jpg,.jpeg,.gif,.bmp,.webp,.tiff,.tif,.txt,.md,.rst,.csv,.json';
+
+  function handleFileChange(e) {
+    var f = e.target.files && e.target.files[0];
+    if (f) {
+      setSelFile(f);
+      if (!colName.trim()) setColName(f.name.replace(/\.[^.]+$/, ''));
+    }
+  }
+
+  function handleDrop(e) {
+    e.preventDefault();
+    setDrag(false);
+    var f = e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) {
+      setSelFile(f);
+      if (!colName.trim()) setColName(f.name.replace(/\.[^.]+$/, ''));
+    }
+  }
+
+  function handleIngest() {
+    if (!selFile || loading) return;
+    setLoading(true);
+    setProgress(10);
+    setStatus({ text: 'Uploading…', type: '' });
+
+    var fd = new FormData();
+    fd.append('file', selFile);
+    fd.append('collection_name', colName.trim() || selFile.name);
+
+    // Simulate progress while fetching
+    var fakeInterval = setInterval(function() {
+      setProgress(function(p) { return p < 85 ? p + 7 : p; });
+    }, 600);
+
+    fetch(API_BASE + '/api/ingest', { method: 'POST', body: fd })
+      .then(function(r) { return r.json(); })
+      .then(function(data) {
+        clearInterval(fakeInterval);
+        if (data.ok) {
+          setProgress(100);
+          setStatus({
+            text: '✅ Ingested: ' + data.text_chunks + ' text, ' + data.image_chunks + ' image chunks',
+            type: 'ok',
+          });
+          setSelFile(null);
+          setColName('');
+          onIngest();
+          setTimeout(function() { setProgress(0); setStatus({ text: '', type: '' }); }, 3000);
+        } else {
+          setProgress(0);
+          setStatus({ text: '❌ ' + data.error, type: 'error' });
+        }
+      })
+      .catch(function(err) {
+        clearInterval(fakeInterval);
+        setProgress(0);
+        setStatus({ text: '❌ ' + err.message, type: 'error' });
+      })
+      .finally(function() { setLoading(false); });
+  }
+
+  // Group collections
+  function groupByDate(cols) {
+    var today = [], older = [];
+    var now = Date.now();
+    cols.forEach(function(c) {
+      var ts = c.created_at ? new Date(c.created_at).getTime() : 0;
+      if (now - ts < 86400000) today.push(c);
+      else older.push(c);
+    });
+    return { today: today, older: older };
+  }
+
+  var grouped = groupByDate(collections);
+
+  function renderCollection(col) {
+    var sel = selectedCols.indexOf(col.id) !== -1;
+    return h('div', {
+      key: col.id,
+      className: 'collection-card' + (sel ? ' selected' : ''),
+    },
+      h('div', { className: 'collection-card-top' },
+        h('input', {
+          type: 'checkbox',
+          className: 'col-checkbox',
+          checked: sel,
+          onChange: function() { onToggleCol(col.id); },
+          id: 'col-' + col.id,
+        }),
+        h('label', {
+          htmlFor: 'col-' + col.id,
+          className: 'col-name',
+          title: col.name,
+          style: { cursor: 'pointer' }
+        }, col.name),
+        h('button', {
+          className: 'col-delete-btn',
+          title: 'Delete collection',
+          onClick: function() { onDelete(col.id, col.name); },
+        }, '🗑')
+      ),
+      h('div', { className: 'col-meta' },
+        col.source_file && h('span', { className: 'col-meta-badge' }, '📄 ', col.source_file),
+        h('span', { className: 'col-meta-badge' }, '📝 ', col.text_count || 0, ' text'),
+        h('span', { className: 'col-meta-badge' }, '🖼 ', col.image_count || 0, ' img'),
+        col.created_at && h('span', { className: 'col-meta-badge' },
+          '🕐 ', formatDate(new Date(col.created_at).getTime())
+        )
+      )
+    );
+  }
+
+  return h('div', { className: 'kb-panel' },
+    // ── Header ───────────────────────────────────────────────────
+    h('div', { className: 'kb-header' },
+      h('div', { className: 'kb-header-icon' }, '📚'),
+      h('div', { className: 'kb-header-title' }, 'Knowledge Base'),
+      h('button', { className: 'kb-close-btn', onClick: onClose, title: 'Close' }, '✕')
+    ),
+
+    // ── Upload zone ───────────────────────────────────────────────
+    h('div', { className: 'kb-upload-section' },
+      selFile
+        ? h('div', { className: 'upload-zone', style: { cursor: 'default' } },
+            h('span', { className: 'upload-icon' }, '📎'),
+            h('div', { className: 'upload-text' },
+              h('strong', null, selFile.name),
+              h('div', { style: { fontSize: 11, color: '#aaa', marginTop: 2 } },
+                (selFile.size / 1024).toFixed(1) + ' KB'
+              )
+            ),
+            !loading && h('button', {
+              onClick: function() { setSelFile(null); setColName(''); },
+              style: { marginTop: 6, fontSize: 11, color: '#d93025', background: 'none', border: 'none', cursor: 'pointer' }
+            }, '✕ Remove')
+          )
+        : h('div', {
+            className: 'upload-zone' + (drag ? ' drag-over' : ''),
+            onDragOver: function(e) { e.preventDefault(); setDrag(true); },
+            onDragLeave: function() { setDrag(false); },
+            onDrop: handleDrop,
+          },
+            h('input', {
+              type: 'file',
+              accept: ALLOWED,
+              onChange: handleFileChange,
+              disabled: loading,
+            }),
+            h('span', { className: 'upload-icon' }, '📂'),
+            h('div', { className: 'upload-text' },
+              h('strong', null, 'Choose File'), ' or drag & drop',
+              h('div', { className: 'exts' }, 'PDF · Images · TXT · MD · CSV · JSON')
+            )
+          ),
+
+      // Collection name + ingest
+      selFile && h('div', { className: 'kb-col-name-row' },
+        h('input', {
+          className: 'kb-col-name-input',
+          type: 'text',
+          placeholder: 'Collection name…',
+          value: colName,
+          onChange: function(e) { setColName(e.target.value); },
+          disabled: loading,
+        }),
+        h('button', {
+          className: 'kb-ingest-btn',
+          onClick: handleIngest,
+          disabled: loading || !selFile,
+        },
+          loading ? h('span', { className: 'spinner white' }) : '⬆ Ingest'
+        )
+      ),
+
+      // Progress
+      progress > 0 && h('div', { className: 'ingest-progress' },
+        h('div', { className: 'ingest-progress-bar', style: { width: progress + '%' } })
+      ),
+      status.text && h('div', { className: 'ingest-status ' + status.type }, status.text)
+    ),
+
+    // ── Select all/none ───────────────────────────────────────────
+    collections.length > 1 && h('div', { className: 'kb-select-row' },
+      h('button', { className: 'kb-select-btn', onClick: onSelectAll }, 'Select All'),
+      h('button', { className: 'kb-select-btn', onClick: onSelectNone }, 'Select None'),
+      h('span', { style: { fontSize: 11, color: 'var(--muted)', marginLeft: 'auto' } },
+        selectedCols.length + '/' + collections.length + ' selected'
+      )
+    ),
+
+    // ── Collection list ───────────────────────────────────────────
+    h('div', { className: 'kb-collections-label' },
+      'Stored Collections (' + collections.length + ')'
+    ),
+    h('div', { className: 'kb-collections-list' },
+      collections.length === 0
+        ? h('div', { className: 'kb-empty' },
+            '📭 No collections yet. Upload a file to get started.'
+          )
+        : h('div', null,
+            grouped.today.length > 0 && h('div', null,
+              h('div', { className: 'session-group-label' }, 'Today'),
+              grouped.today.map(renderCollection)
+            ),
+            grouped.older.length > 0 && h('div', null,
+              h('div', { className: 'session-group-label' }, 'Older'),
+              grouped.older.map(renderCollection)
+            )
+          )
+    )
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Left sidebar — Chat history
+// ═══════════════════════════════════════════════════════════════════════
+
+function Sidebar(props) {
+  var sessions    = props.sessions    || [];
+  var activeId    = props.activeId;
+  var onNew       = props.onNew;
+  var onSelect    = props.onSelect;
+  var onRename    = props.onRename;
+  var onDelete    = props.onDelete;
+  var onClose     = props.onClose;
+  var serverStatus = props.serverStatus;
+
+  var _search   = React.useState('');
+  var search = _search[0]; var setSearch = _search[1];
+  var _renaming = React.useState(null);
+  var renamingId = _renaming[0]; var setRenamingId = _renaming[1];
+  var _renameVal = React.useState('');
+  var renameVal = _renameVal[0]; var setRenameVal = _renameVal[1];
+
+  var filtered = sessions.filter(function(s) {
+    return !search.trim() || s.name.toLowerCase().includes(search.toLowerCase());
+  });
+
+  // Group by date
+  var now = Date.now();
+  var today = [], yesterday = [], older = [];
+  filtered.forEach(function(s) {
+    var diff = now - s.updatedAt;
+    if (diff < 86400000)    today.push(s);
+    else if (diff < 172800000) yesterday.push(s);
+    else                    older.push(s);
+  });
+
+  function startRename(s) {
+    setRenamingId(s.id);
+    setRenameVal(s.name);
+  }
+
+  function commitRename() {
+    if (renameVal.trim()) onRename(renamingId, renameVal.trim());
+    setRenamingId(null);
+  }
+
+  function renderSession(s) {
+    var isActive  = s.id === activeId;
+    var isRenaming = renamingId === s.id;
+    var preview   = s.messages && s.messages.length > 0
+      ? s.messages[s.messages.length - 1].content.slice(0, 40)
+      : 'No messages yet';
+
+    return h('div', {
+      key: s.id,
+      className: 'session-item' + (isActive ? ' active' : ''),
+      onClick: function() { if (!isRenaming) { onSelect(s.id); onClose && onClose(); } },
+    },
+      h('span', { className: 'session-icon' }, '💬'),
+      h('div', { className: 'session-info' },
+        isRenaming
+          ? h('input', {
+              className: 'session-rename-input',
+              value: renameVal,
+              autoFocus: true,
+              onChange: function(e) { setRenameVal(e.target.value); },
+              onKeyDown: function(e) {
+                if (e.key === 'Enter') commitRename();
+                if (e.key === 'Escape') setRenamingId(null);
+                e.stopPropagation();
+              },
+              onBlur: commitRename,
+              onClick: function(e) { e.stopPropagation(); },
+            })
+          : h('div', { className: 'session-name' }, s.name),
+        !isRenaming && h('div', { className: 'session-meta' }, preview)
+      ),
+      !isRenaming && h('div', { className: 'session-actions' },
+        h('button', {
+          className: 'session-action-btn',
+          title: 'Rename',
+          onClick: function(e) { e.stopPropagation(); startRename(s); },
+        }, '✏️'),
+        h('button', {
+          className: 'session-action-btn danger',
+          title: 'Delete',
+          onClick: function(e) {
+            e.stopPropagation();
+            if (window.confirm('Delete "' + s.name + '"?')) onDelete(s.id);
+          },
+        }, '🗑')
+      )
+    );
+  }
+
+  function renderGroup(label, group) {
+    if (!group.length) return null;
+    return h('div', null,
+      h('div', { className: 'session-group-label' }, label),
+      group.map(renderSession)
+    );
+  }
+
+  var statusCls = serverStatus === 'ok' ? 'ok' : serverStatus === 'warn' ? 'warn' : 'error';
+  var statusText = serverStatus === 'ok' ? 'All systems ready' :
+                   serverStatus === 'warn' ? 'Checking…' : 'Server unreachable';
+
+  return h('div', { className: 'sidebar' },
+    // Header
+    h('div', { className: 'sidebar-header' },
+      h('div', { className: 'sidebar-logo' }, '🔍'),
+      h('div', { className: 'sidebar-title' }, 'RAG ', h('span', null, 'Chat'))
+    ),
+    // New chat button
+    h('button', { className: 'new-chat-btn', onClick: onNew }, '+ New Chat'),
+    // Search
+    h('div', { className: 'sidebar-search' },
+      h('input', {
+        className: 'sidebar-search-input',
+        type: 'text',
+        placeholder: 'Search conversations…',
+        value: search,
+        onChange: function(e) { setSearch(e.target.value); },
+      })
+    ),
+    // Session list
+    h('div', { className: 'session-list' },
+      sessions.length === 0
+        ? h('div', { style: { padding: '20px 10px', color: 'var(--muted)', fontSize: 12, textAlign: 'center' } },
+            'No conversations yet.\nClick "+ New Chat" to start.'
+          )
+        : h('div', null,
+            renderGroup('Today',     today),
+            renderGroup('Yesterday', yesterday),
+            renderGroup('Older',     older)
+          )
+    ),
+    // Footer
+    h('div', { className: 'sidebar-footer' },
+      h('div', { className: 'status-dot ' + statusCls }),
+      h('span', { className: 'status-label' }, statusText)
+    )
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Main App
+// ═══════════════════════════════════════════════════════════════════════
+
+function App() {
+  // ── Sessions (chat history) ─────────────────────────────────────
+  var _sessions = React.useState(loadSessions);
+  var sessions = _sessions[0]; var setSessions = _sessions[1];
+
+  var _activeId = React.useState(function() {
+    var id = loadActiveId();
+    var all = loadSessions();
+    return (id && all.find(function(s) { return s.id === id; })) ? id : null;
+  });
+  var activeId = _activeId[0]; var setActiveId = _activeId[1];
+
+  // ── Collections ─────────────────────────────────────────────────
+  var _collections = React.useState([]);
+  var collections = _collections[0]; var setCollections = _collections[1];
+  var _selectedCols = React.useState([]);
+  var selectedCols = _selectedCols[0]; var setSelectedCols = _selectedCols[1];
+
+  // ── Streaming ───────────────────────────────────────────────────
+  var _streaming = React.useState(false);
+  var isStreaming = _streaming[0]; var setIsStreaming = _streaming[1];
+  var abortRef = React.useRef(null);
+  var streamingMsgRef = React.useRef(null);
+
+  // ── UI state ────────────────────────────────────────────────────
+  var _sidebarOpen = React.useState(true);
+  var sidebarOpen = _sidebarOpen[0]; var setSidebarOpen = _sidebarOpen[1];
+  var _kbOpen = React.useState(true);
+  var kbOpen = _kbOpen[0]; var setKbOpen = _kbOpen[1];
+  var _serverStatus = React.useState('warn');
+  var serverStatus = _serverStatus[0]; var setServerStatus = _serverStatus[1];
+
+  var { toasts, toast } = useToast();
+
+  // Scroll ref
+  var messagesEndRef = React.useRef(null);
+
+  // ── Derive active session ────────────────────────────────────────
+  var activeSession = React.useMemo(function() {
+    return sessions.find(function(s) { return s.id === activeId; }) || null;
+  }, [sessions, activeId]);
+
+  var messages = activeSession ? (activeSession.messages || []) : [];
+
+  // ── Persist ──────────────────────────────────────────────────────
+  React.useEffect(function() { saveSessions(sessions); }, [sessions]);
+  React.useEffect(function() { saveActiveId(activeId); }, [activeId]);
+
+  // ── Auto-scroll ──────────────────────────────────────────────────
+  React.useEffect(function() {
+    if (messagesEndRef.current) {
+      messagesEndRef.current.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages, isStreaming]);
+
+  // ── Health check ─────────────────────────────────────────────────
+  React.useEffect(function() {
+    function check() {
+      fetch(API_BASE + '/health')
+        .then(function(r) { return r.json(); })
+        .then(function(data) { setServerStatus(data.ok ? 'ok' : 'warn'); })
+        .catch(function() { setServerStatus('error'); });
+    }
+    check();
+    var iv = setInterval(check, 30000);
+    return function() { clearInterval(iv); };
+  }, []);
+
+  // ── Load collections ─────────────────────────────────────────────
+  function loadCollections() {
+    fetch(API_BASE + '/api/collections')
+      .then(function(r) { return r.json(); })
+      .then(function(data) {
+        if (data.ok) {
+          setCollections(data.collections);
+          // Auto-select any newly added collections
+          setSelectedCols(function(prev) {
+            var existing = new Set(prev);
+            data.collections.forEach(function(c) { existing.add(c.id); });
+            return Array.from(existing).filter(function(id) {
+              return data.collections.some(function(c) { return c.id === id; });
+            });
+          });
+        }
+      })
+      .catch(function() {});
+  }
+
+  React.useEffect(function() { loadCollections(); }, []);
+
+  // ── Session management ───────────────────────────────────────────
+  function createSession(name) {
+    var id = generateId();
+    var s = {
+      id:        id,
+      name:      name || 'New Chat',
+      messages:  [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    setSessions(function(prev) { return [s].concat(prev); });
+    setActiveId(id);
+    return id;
+  }
+
+  function selectSession(id) {
+    setActiveId(id);
+  }
+
+  function renameSession(id, name) {
+    setSessions(function(prev) {
+      return prev.map(function(s) {
+        return s.id === id ? Object.assign({}, s, { name: name }) : s;
+      });
+    });
+  }
+
+  function deleteSession(id) {
+    setSessions(function(prev) { return prev.filter(function(s) { return s.id !== id; }); });
+    if (activeId === id) {
+      var remaining = sessions.filter(function(s) { return s.id !== id; });
+      setActiveId(remaining.length > 0 ? remaining[0].id : null);
+    }
+  }
+
+  function addMessage(sessionId, msg) {
+    setSessions(function(prev) {
+      return prev.map(function(s) {
+        if (s.id !== sessionId) return s;
+        var msgs = (s.messages || []).concat([msg]);
+        var autoName = s.name === 'New Chat' && msg.role === 'user'
+          ? msg.content.slice(0, 36) + (msg.content.length > 36 ? '…' : '')
+          : s.name;
+        return Object.assign({}, s, { messages: msgs, name: autoName, updatedAt: Date.now() });
+      });
+    });
+  }
+
+  function updateLastAIMessage(sessionId, content, sources, error) {
+    setSessions(function(prev) {
+      return prev.map(function(s) {
+        if (s.id !== sessionId) return s;
+        var msgs = (s.messages || []).slice();
+        for (var i = msgs.length - 1; i >= 0; i--) {
+          if (msgs[i].role === 'ai') {
+            msgs[i] = Object.assign({}, msgs[i], {
+              content: content,
+              sources: sources || msgs[i].sources,
+              error:   error || false,
+            });
+            break;
+          }
+        }
+        return Object.assign({}, s, { messages: msgs, updatedAt: Date.now() });
+      });
+    });
+  }
+
+  // ── Send message ─────────────────────────────────────────────────
+  function sendMessage(text) {
+    if (!text.trim() || isStreaming) return;
+    if (!selectedCols.length) {
+      toast('Select at least one collection to search.', 'warn');
+      return;
+    }
+
+    // Ensure we have an active session
+    var sessionId = activeId;
+    if (!sessionId) {
+      sessionId = createSession(text.slice(0, 36) + (text.length > 36 ? '…' : ''));
+    }
+
+    // Add user message
+    var userMsg = { id: generateId(), role: 'user', content: text, ts: Date.now() };
+    addMessage(sessionId, userMsg);
+
+    // Add placeholder AI message
+    var aiMsg = { id: generateId(), role: 'ai', content: '', sources: [], ts: Date.now() };
+    addMessage(sessionId, aiMsg);
+    streamingMsgRef.current = aiMsg;
+
+    setIsStreaming(true);
+    var ac = new AbortController();
+    abortRef.current = ac;
+
+    var fullContent = '';
+    var sources     = [];
+
+    fetch(API_BASE + '/api/query', {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify({
+        question:       text,
+        collection_ids: selectedCols,
+        n_results:      5,
+        stream:         true,
+      }),
+      signal: ac.signal,
+    })
+    .then(function(r) {
+      if (!r.ok) throw new Error('Server error ' + r.status);
+      var reader  = r.body.getReader();
+      var decoder = new TextDecoder();
+      var buf     = '';
+
+      function pump() {
+        return reader.read().then(function(result) {
+          if (result.done) return;
+          buf += decoder.decode(result.value, { stream: true });
+
+          var parts = buf.split('\n\n');
+          buf = parts.pop();   // keep incomplete last chunk
+
+          parts.forEach(function(part) {
+            var lines   = part.split('\n');
+            var evtType = '';
+            var dataStr = '';
+            lines.forEach(function(line) {
+              if (line.startsWith('event: ')) evtType = line.slice(7).trim();
+              if (line.startsWith('data: '))  dataStr  = line.slice(6);
+            });
+            if (!dataStr) return;
+
+            if (evtType === 'sources') {
+              try { sources = JSON.parse(dataStr); } catch (e) {}
+            } else if (evtType === 'token') {
+              try { fullContent += JSON.parse(dataStr); } catch (e) { fullContent += dataStr; }
+              updateLastAIMessage(sessionId, fullContent, sources, false);
+            } else if (evtType === 'error') {
+              var errMsg = '';
+              try { errMsg = JSON.parse(dataStr); } catch (e) { errMsg = dataStr; }
+              updateLastAIMessage(sessionId, errMsg || 'An error occurred.', sources, true);
+            }
+          });
+          return pump();
+        });
+      }
+      return pump();
+    })
+    .then(function() {
+      updateLastAIMessage(sessionId, fullContent || 'No response generated.', sources, false);
+    })
+    .catch(function(err) {
+      if (err.name !== 'AbortError') {
+        updateLastAIMessage(sessionId, err.message || 'Request failed.', sources, true);
+        toast('Query failed: ' + err.message, 'error');
+      }
+    })
+    .finally(function() {
+      setIsStreaming(false);
+      streamingMsgRef.current = null;
+      abortRef.current = null;
+    });
+  }
+
+  function stopStreaming() {
+    if (abortRef.current) abortRef.current.abort();
+    setIsStreaming(false);
+  }
+
+  // ── Collection management ────────────────────────────────────────
+  function toggleCol(id) {
+    setSelectedCols(function(prev) {
+      return prev.indexOf(id) !== -1
+        ? prev.filter(function(x) { return x !== id; })
+        : prev.concat([id]);
+    });
+  }
+
+  function selectAllCols() {
+    setSelectedCols(collections.map(function(c) { return c.id; }));
+  }
+
+  function selectNoneCols() { setSelectedCols([]); }
+
+  function deleteCollection(id, name) {
+    if (!window.confirm('Delete collection "' + name + '"? This cannot be undone.')) return;
+    fetch(API_BASE + '/api/collections/' + id, { method: 'DELETE' })
+      .then(function(r) { return r.json(); })
+      .then(function(data) {
+        if (data.ok) {
+          toast('Collection deleted.', 'success');
+          setSelectedCols(function(prev) { return prev.filter(function(x) { return x !== id; }); });
+          loadCollections();
+        } else {
+          toast('Delete failed: ' + data.error, 'error');
+        }
+      })
+      .catch(function(err) { toast('Delete failed: ' + err.message, 'error'); });
+  }
+
+  // ── Quick action ─────────────────────────────────────────────────
+  function handleQuickAction(prompt) {
+    if (!selectedCols.length) {
+      toast('Upload a document and select a collection first.', 'warn');
+      return;
+    }
+    if (!activeId) createSession(prompt.slice(0, 36) + '…');
+    sendMessage(prompt);
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // Render
+  // ═══════════════════════════════════════════════════════════════════
+
+  var currentSession = activeSession;
+  var currentMessages = currentSession ? (currentSession.messages || []) : [];
+
+  return h('div', { id: 'app' },
+
+    // ── Left sidebar ─────────────────────────────────────────────
+    h('div', { className: 'sidebar' + (sidebarOpen ? '' : ' collapsed') },
+      h(Sidebar, {
+        sessions:    sessions,
+        activeId:    activeId,
+        onNew:       function() { createSession('New Chat'); },
+        onSelect:    selectSession,
+        onRename:    renameSession,
+        onDelete:    deleteSession,
+        onClose:     function() { setSidebarOpen(false); },
+        serverStatus: serverStatus,
+      })
+    ),
+
+    // ── Main chat area ───────────────────────────────────────────
+    h('div', { className: 'chat-main' },
+
+      // Topbar
+      h('div', { className: 'chat-topbar' },
+        h('button', {
+          className: 'topbar-toggle-btn',
+          onClick: function() { setSidebarOpen(!sidebarOpen); },
+          title: sidebarOpen ? 'Hide sidebar' : 'Show sidebar',
+        }, sidebarOpen ? '◀' : '▶'),
+
+        h('div', { className: 'topbar-session-name' },
+          currentSession ? currentSession.name : 'RAG Chat'
+        ),
+
+        h('span', { className: 'topbar-model-badge' }, 'qwen3:9b'),
+
+        h('button', {
+          className: 'topbar-kb-btn' + (kbOpen ? ' active' : ''),
+          onClick: function() { setKbOpen(!kbOpen); },
+          title: 'Toggle Knowledge Base panel',
+        }, '📚 Knowledge Base')
+      ),
+
+      // Messages
+      h('div', { className: 'messages-area' },
+        currentMessages.length === 0
+          ? h('div', { className: 'empty-state' },
+              h('div', { className: 'empty-logo' }, '🔍'),
+              h('div', { className: 'empty-title' }, 'Ask your documents'),
+              h('div', { className: 'empty-sub' },
+                collections.length === 0
+                  ? 'Upload a PDF, image, or text file in the Knowledge Base panel to get started.'
+                  : 'Ask any question about your ' + collections.length + ' collection' +
+                    (collections.length !== 1 ? 's' : '') + '.'
+              ),
+              h('div', { className: 'quick-actions' },
+                QUICK_ACTIONS.map(function(qa, i) {
+                  return h('div', {
+                    key: i,
+                    className: 'quick-action-card',
+                    style: { animationDelay: (i * 0.06) + 's' },
+                    onClick: function() { handleQuickAction(qa.text); },
+                  },
+                    h('div', { className: 'quick-action-icon' }, qa.icon),
+                    h('div', { className: 'quick-action-text' }, qa.text)
+                  );
+                })
+              )
+            )
+          : h('div', null,
+              currentMessages.map(function(msg) {
+                return h(MessageBubble, {
+                  key: msg.id,
+                  msg: msg,
+                  isStreaming: isStreaming,
+                  streamingMsg: streamingMsgRef.current,
+                });
+              }),
+              h('div', { ref: messagesEndRef })
+            )
+      ),
+
+      // Chat input
+      h(ChatInputBar, {
+        onSend:       sendMessage,
+        isStreaming:  isStreaming,
+        onStop:       stopStreaming,
+        collections:  collections,
+        selectedCols: selectedCols,
+        onToggleCol:  toggleCol,
+        onSelectAll:  selectAllCols,
+        onSelectNone: selectNoneCols,
+      })
+    ),
+
+    // ── Knowledge base panel ─────────────────────────────────────
+    h('div', { className: 'kb-panel' + (kbOpen ? '' : ' collapsed') },
+      h(KBPanel, {
+        collections:  collections,
+        selectedCols: selectedCols,
+        onToggleCol:  toggleCol,
+        onSelectAll:  selectAllCols,
+        onSelectNone: selectNoneCols,
+        onDelete:     deleteCollection,
+        onIngest:     loadCollections,
+        onClose:      function() { setKbOpen(false); },
+      })
+    ),
+
+    // ── Toast notifications ──────────────────────────────────────
+    ReactDOM.createPortal(
+      h('div', { className: 'toast-container' },
+        toasts.map(function(t) {
+          return h('div', { key: t.id, className: 'toast ' + t.type }, t.msg);
+        })
+      ),
+      document.getElementById('toast-root')
+    )
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Mount
+// ═══════════════════════════════════════════════════════════════════════
+ReactDOM.render(h(App), document.getElementById('app'));
+
+})();
+</script>
+</body>
+</html>
